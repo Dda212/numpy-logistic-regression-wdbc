@@ -17,8 +17,21 @@ def sigmoid(z):
     return result
 
 
+def _training_inputs(X, y, w, b):
+    X, y, w = np.asarray(X), np.asarray(y), np.asarray(w, dtype=np.float64)
+    b = np.asarray(b)
+    if X.ndim != 2 or y.ndim != 1 or w.ndim != 1:
+        raise ValueError("Expected X with shape (m, n), y with (m,), and w with (n,).")
+    if X.shape != (y.size, w.size) or y.size == 0:
+        raise ValueError("Sample and feature counts must match, with at least one sample.")
+    if b.ndim != 0:
+        raise ValueError("The intercept b must be a scalar.")
+    return X, y, w, float(b)
+
+
 def compute_loss(X, y, w, b, lam):
     """Return mean binary cross-entropy plus L2 regularization."""
+    X, y, w, b = _training_inputs(X, y, w, b)
     scores = X @ w + b
     # For y=1 this is log(1 + exp(-z)), and for y=0 it is log(1 + exp(z)).
     cross_entropy = np.logaddexp(0.0, (1.0 - 2.0 * y) * scores).mean()
@@ -27,6 +40,7 @@ def compute_loss(X, y, w, b, lam):
 
 def compute_gradients(X, y, w, b, lam):
     """Return analytic gradients for the weights and the intercept."""
+    X, y, w, b = _training_inputs(X, y, w, b)
     residual = sigmoid(X @ w + b) - y
     dw = (X.T @ residual + lam * w) / len(y)
     db = float(residual.mean())
@@ -133,7 +147,7 @@ def report_loss(label, loss_history):
     )
 
 
-def report_metrics(name, train_y, train_pred, test_y, test_pred, benign_probability):
+def report_metrics(name, train_y, train_pred, test_y, test_pred, malignant_scores):
     from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
 
     metrics = (
@@ -142,7 +156,7 @@ def report_metrics(name, train_y, train_pred, test_y, test_pred, benign_probabil
         precision_score(test_y, test_pred, pos_label=0, zero_division=0),
         recall_score(test_y, test_pred, pos_label=0, zero_division=0),
         f1_score(test_y, test_pred, pos_label=0, zero_division=0),
-        roc_auc_score(1 - test_y, 1 - benign_probability),
+        roc_auc_score(1 - test_y, malignant_scores),
     )
     print(f"{name:>9} " + " ".join(f"{value:>11.6f}" for value in metrics))
 
@@ -222,10 +236,12 @@ def main(output_dir):
     reference = LogisticRegression(C=1 / base_lam, solver="lbfgs", max_iter=5000, tol=1e-11)
     reference.fit(train, train_y)
     print("\n             train_acc    test_acc   precision      recall          f1         auc")
-    p_benign = predict_proba(test, w, b)
-    report_metrics("NumPy", train_y, predict(train, w, b), test_y, predict(test, w, b), p_benign)
+    # Higher scores now mean more evidence for the malignant class (label 0).
+    malignant_scores = -(test @ w + b)
+    report_metrics("NumPy", train_y, predict(train, w, b), test_y, predict(test, w, b),
+                   malignant_scores)
     report_metrics("sklearn", train_y, reference.predict(train), test_y, reference.predict(test),
-                   reference.predict_proba(test)[:, 1])
+                   -reference.decision_function(test))
     ref_w = reference.coef_.ravel()
     similarity = (w @ ref_w) / (np.linalg.norm(w) * np.linalg.norm(ref_w))
     print(f"Weight cosine similarity: {similarity:.6f}")
@@ -254,15 +270,18 @@ def main(output_dir):
         print(f"{lam:>6g} {train_acc:.6f} {test_acc:.6f} "
               f"{100 * (train_acc - test_acc):+6.2f} {norm:.6f}")
 
-    print("\nStandardization comparison")
-    raw_history = gradient_descent(train_raw, train_y, w_init, 0.0, base_lr, base_lam, steps)[2]
-    scaling_curves = {"Standardized": history, "Raw": raw_history}
-    for label, curve in scaling_curves.items():
+    print("\nStandardization comparison (lambda=0)")
+    scaling_curves = {}
+    for label, data in (("Standardized", train), ("Raw", train_raw)):
+        # Compare the same unregularized objective in both coordinate systems.
+        curve = gradient_descent(data, train_y, w_init, 0.0, base_lr, 0.0, steps)[2]
+        scaling_curves[label] = curve
         report_loss(label, curve)
 
     print("\nMalignant probability threshold demo (threshold, missed malignant, false alarms)")
+    p_malignant = sigmoid(malignant_scores)
     for threshold in (0.50, 0.30, 0.10):
-        flagged = 1 - p_benign >= threshold
+        flagged = p_malignant >= threshold
         missed = np.count_nonzero((test_y == 0) & ~flagged)
         false_alarms = np.count_nonzero((test_y == 1) & flagged)
         print(f"{threshold:.2f} {missed:>4} {false_alarms:>4}")
